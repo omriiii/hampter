@@ -5,6 +5,7 @@ import keyword
 import os
 import pickle
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -18,13 +19,17 @@ from typing import get_type_hints
 
 import lmdb
 
-# Default db directory for the current OS
+DEFAULT_NAME = 'hampter_default_cache'  # used when init_default was never called
+EXTENSION = '.mdb'  # what LMDB itself uses (data.mdb)
+
+# Default db directory for the current OS, created when first used. Always private to the user: cache files are pickles,
+# so whoever can write them can run code as you
 if os.name == 'nt':
-    DB_DIR = os.environ.get('PROGRAMDATA', 'C:/ProgramData')
+    DB_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~/AppData/Local'), 'hampter')
 elif sys.platform == 'darwin':
-    DB_DIR = os.path.expanduser('~/Library/Application Support')
-else:
-    DB_DIR = '/var/'
+    DB_DIR = os.path.expanduser('~/Library/Caches/hampter')
+else:  # /var and /var/cache are only writable by root
+    DB_DIR = f'/var/tmp/hampter-{os.getuid()}'
 
 class CorruptedError(RuntimeError):
     """The cache file is damaged. Delete it to start with an empty cache."""
@@ -48,10 +53,18 @@ def _pack(key, result):
 # Initialized hampter instances: name -> open LMDB environment
 _instances = {}
 _files = {}  # name -> os.stat of the opened file, to notice when it was deleted or replaced
-_last = None  # name of the last instance init was called on
-_init_lock = threading.Lock()
+_default = None  # name of the instance used by @hampter without a name, see init_default
+_init_lock = threading.RLock()
 _force_name = 'hampter_force_generate'  # argument that makes a cached function run again, see set_force_generate_name
 _decorated = weakref.WeakSet()  # every cached function that still exists
+
+def _make_db_dir():
+    os.makedirs(DB_DIR, mode=0o700, exist_ok=True)
+    if os.name != 'nt':  # /var/tmp is shared, so another user could have created the folder first
+        info = os.lstat(DB_DIR)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise PermissionError(f'hampter does not trust its default folder {DB_DIR}: it must be a real folder that you own and '
+                                  'only you can write to. Fix or delete it, or pass another folder to hampter_lib.init(name, folder)')
 
 def _open(path, map_size):
     if not os.path.isdir(os.path.dirname(path) or '.'):
@@ -73,21 +86,29 @@ def _add(name, path, map_size):
     _instances[name] = _open(path, map_size)
     _files[name] = os.stat(path)
 
-def init(name: str,
-         db_fname_dir: str=DB_DIR,
+def init(name: str,  # the .mdb extension is optional
+         db_fname_dir: str=None,  # existing folder, None = DB_DIR
          map_size: int=2**30):  # maximum db size in bytes
-    global _last
-    path = os.path.join(db_fname_dir, name)
+    if db_fname_dir is None:
+        _make_db_dir()
+        db_fname_dir = DB_DIR
+    name = name.removesuffix(EXTENSION)
+    path = os.path.join(db_fname_dir, name + EXTENSION)
     with _init_lock:
         if name in _instances:
             env = _instances[name]
             same_file = os.path.exists(path) and os.path.samestat(os.stat(path), _files[name])
             if same_file and env.info()['map_size'] == map_size:
-                _last = name
                 return  # already open, other threads may be using it
             _instances.pop(name).close()
         _add(name, path, map_size)
-        _last = name
+
+def init_default(name: str=DEFAULT_NAME, db_fname_dir: str=None, map_size: int=2**30):
+    """Like init, and also makes it the instance that @hampter uses when it is not given a name."""
+    global _default
+    with _init_lock:
+        init(name, db_fname_dir, map_size)
+        _default = name.removesuffix(EXTENSION)
 
 def _check_force_name(func, name):
     if name in inspect.signature(func).parameters:
@@ -163,7 +184,7 @@ def _class_state(func, cls):
                 state[name].append(pickle.dumps(_identity(value), 5))
     return repr([item for item in state.items() if item[1]]).encode()
 
-def hampter(name: str=None,  # None = the instance init was last called on, looked up on every call
+def hampter(name: str=None,  # None = the default instance, looked up on every call
         ttl: float=-1):  # seconds a result stays valid, -1 = forever
     if callable(name):  # plain @hampter without parentheses
         return hampter()(name)
@@ -171,9 +192,11 @@ def hampter(name: str=None,  # None = the instance init was last called on, look
         raise ValueError(f'ttl must be a positive number of seconds or -1, got {ttl}')
 
     def get_env():
-        used = _last if name is None else name
-        if used is None:
-            raise RuntimeError('no hampter is initialized, call hampter_lib.init(name) first')
+        if name is None and _default is None:
+            with _init_lock:
+                if _default is None:  # another thread can have set it in the meantime
+                    init_default()
+        used = _default if name is None else name.removesuffix(EXTENSION)
         if used not in _instances:
             raise RuntimeError(f"hampter '{used}' is not initialized, call hampter_lib.init('{used}') first")
         return _instances[used]

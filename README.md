@@ -12,9 +12,7 @@ In my machine learning tasks I have a lot of feature engineering functions that 
 ## Cache a function
 
 ```python
-from src.hampter.hampter_lib import init, hampter
-
-init('my_cache.db', '.')  # file name, existing folder
+from src.hampter.hampter_lib import hampter
 
 @hampter()
 def add(a, b):
@@ -22,6 +20,24 @@ def add(a, b):
 
 add(5, 3)  # runs
 add(5, 3)  # cached
+```
+
+## Default hampter
+
+`@hampter()` without a name uses the **default hampter**. With no setup, that is `hampter_default_cache.mdb`, stored in:
+
+| OS | Default folder |
+|---|---|
+| Linux | `/var/tmp/hampter-<user id>` |
+| macOS | `~/Library/Caches/hampter` |
+| Windows | `%LOCALAPPDATA%\hampter` |
+
+Use `init_default` to change it:
+
+```python
+from src.hampter.hampter_lib import init_default
+
+init_default('my_cache', '.')  # ./my_cache.mdb; without a folder, the default folder is used
 ```
 
 ## Expire results
@@ -72,10 +88,11 @@ Car('blue').describe()  # runs
 
 ```python
 import random
+from src.hampter.hampter_lib import init
 
-init('random.db', '.')
+init('random', '.')  # does not change the default hampter
 
-@hampter('random.db')  # without a name, the last init is used
+@hampter('random')
 def random_number(low, high):
     return random.randint(low, high)
 ```
@@ -91,6 +108,7 @@ Because this is Quick & Dirty:
 - Results are stored with `pickle`, so only open cache files you trust.
 - This is designed for single threaded applications.
 
-## Feature List
+## Feature List / Omri's TODO:
 - I haven't considered what happens if someone writes a function, caches it, and then edits the function.
-- Cache per application runtime that terminates when application closes
+- Functionality for cache per application runtime that terminates when application closes
+- Add package website so our README can have a cute hampter png :)

@@ -3,9 +3,9 @@ import tempfile
 import time
 
 from src.hampter import hampter_lib
-from src.hampter.hampter_lib import init, hampter
+from src.hampter.hampter_lib import init, init_default, hampter
 
-init('test.db', tempfile.mkdtemp())
+init_default('test', tempfile.mkdtemp())
 
 @hampter()
 def add(a: int, b: int):
@@ -49,9 +49,9 @@ print(Car('blue').getColor())  # different color: runs again
 car.color = 'green'
 print(car.getColor())          # color changed: runs again
 
-init('random.db', tempfile.mkdtemp())  # a second hampter instance, with its own file
+init('random', tempfile.mkdtemp())  # a second hampter instance, with its own file
 
-@hampter('random.db')
+@hampter('random')
 def random_number(low: int, high: int):
     return random.randint(low, high)
 

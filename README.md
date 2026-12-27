@@ -19,7 +19,7 @@ add(5, 3)  # result is cached from default hampter cache
 ### Features
 - Named instances of Hampter for caching namespace/versioning ([`name='some_hampter_instance_name_here'`](#use-several-caches))
 - Time To Live (TTL) on cached responses ([`ttl=60`](#expire-results))
-- Rerun a function when its code changes (default), or keep its cached results ([`rerun_on_edit=False`](#rerun-after-editing-a-function))
+- Cache index includes function body or not ([`rerun_on_edit=False`](#rerun-after-editing-a-function))
 - Keep results on disk across restarts (default), or only in memory until Python exits ([`persistent=False`](#forget-results-when-python-exits))
 
 ### Installation
@@ -33,7 +33,7 @@ pip install hampter
 ### Why?
 In my machine learning tasks I have a lot of feature engineering functions that take a while to finish and I don't want to manage a seperate database/store.
 
-# Considerations
+### Considerations
 Because this is Quick & Dirty:
 - Results are stored with `pickle`, so only open cache files you trust.
 - This is designed for single threaded applications.

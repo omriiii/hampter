@@ -44,3 +44,4 @@ Because this is Quick & Dirty:
 - Add Github project flow to pypi  
 - Document weird behaviors to consider (eg. calling function that has differnet outputs for concurrent calls that depend on external global variables/other paramters that aren't documented in argumentrs/self instance variables state)
 - Improve decorator flag/arg names?
+- Steal flask's 'app' inteface (see https://pypi.org/project/Flask/ under 'Simple Example')

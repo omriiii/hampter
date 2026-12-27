@@ -42,3 +42,5 @@ Because this is Quick & Dirty:
 - Add package website so our README can have a cute hampter png :)
 - Implement proper docs page :)
 - Add Github project flow to pypi  
+- Document weird behaviors to consider (eg. calling function that has differnet outputs for concurrent calls that depend on external global variables/other paramters that aren't documented in argumentrs/self instance variables state)
+- Improve decorator flag/arg names?

@@ -5,11 +5,11 @@
 Quick & Dirty Persistent Function Output Memoizer. 
 Stores function results on disk (in [LMDB](https://lmdb.readthedocs.io)), so slow calls run only once, even across restarts and processes.
 
-## Why?
+### Why?
 In my machine learning tasks I have a lot of feature engineering functions that take a while to finish and I don't want to manage a seperate database/store.
 
 
-## Cache a function
+### Cache a function
 
 ```python
 from src.hampter.hampter_lib import init, hampter

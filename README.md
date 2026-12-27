@@ -5,11 +5,11 @@
 Quick & Dirty Persistent Function Output Memoizer. 
 Stores function results on disk (in [LMDB](https://lmdb.readthedocs.io)), so slow calls run only once, even across restarts and processes.
 
-## Why?
+### Why?
 In my machine learning tasks I have a lot of feature engineering functions that take a while to finish and I don't want to manage a seperate database/store.
 
 
-## Cache a function
+### Cache a function
 
 ```python
 from src.hampter.hampter_lib import hampter
@@ -22,7 +22,7 @@ add(5, 3)  # runs
 add(5, 3)  # cached
 ```
 
-## Default hampter
+### Default hampter
 
 `@hampter()` without a name uses the **default hampter**. With no setup, that is `hampter_default_cache.mdb`, stored in:
 
@@ -37,10 +37,12 @@ Use `init_default` to change it:
 ```python
 from src.hampter.hampter_lib import init_default
 
+# init_default('hampter_default_cache')  # by default, it is as if you ran this line
+
 init_default('my_cache', '.')  # ./my_cache.mdb; without a folder, the default folder is used
 ```
 
-## Expire results
+### Expire results
 
 ```python
 import time
@@ -50,7 +52,7 @@ def current_time():
     return time.strftime('%H:%M:%S')
 ```
 
-## Force a new result
+### Force a new result
 
 ```python
 add(5, 3, hampter_force_generate=True)  # runs again and replaces the cached result
@@ -66,7 +68,7 @@ set_force_generate_name('refresh')
 add(5, 3, refresh=True)
 ```
 
-## Cache methods
+### Cache methods
 
 Instance variables are part of the cache key.
 
@@ -84,7 +86,7 @@ Car('red').describe()   # cached: same color
 Car('blue').describe()  # runs
 ```
 
-## Use several caches
+### Use several caches
 
 ```python
 import random
@@ -97,7 +99,7 @@ def random_number(low, high):
     return random.randint(low, high)
 ```
 
-## Clear a function's results
+### Clear a function's results
 
 ```python
 random_number.clear()
@@ -108,7 +110,7 @@ Because this is Quick & Dirty:
 - Results are stored with `pickle`, so only open cache files you trust.
 - This is designed for single threaded applications.
 
-## Feature List / Omri's TODO:
+### Feature List / Omri's TODO:
 - I haven't considered what happens if someone writes a function, caches it, and then edits the function.
 - Functionality for cache per application runtime that terminates when application closes
 - Add package website so our README can have a cute hampter png :)

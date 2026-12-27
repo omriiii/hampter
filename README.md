@@ -3,94 +3,45 @@
 # hampter
 
 Quick & Dirty Persistent Function Output Memoizer. 
-Stores function results on disk (in [LMDB](https://lmdb.readthedocs.io)), so slow calls run only once, even across restarts and processes.
-
-### Why?
-In my machine learning tasks I have a lot of feature engineering functions that take a while to finish and I don't want to manage a seperate database/store.
-
-
-### Cache a function
+Stores function results on disk (in [LMDB](https://lmdb.readthedocs.io)), so slow calls run only once, even across application restarts and system restarts.
 
 ```python
-from src.hampter.hampter_lib import init, hampter
-
-init('my_cache.db', '.')  # file name, existing folder
+from hampter.hampter_lib import hampter
 
 @hampter()
 def add(a, b):
     return a + b
 
 add(5, 3)  # runs
-add(5, 3)  # cached
+add(5, 3)  # result is cached from default hampter cache
 ```
 
-## Expire results
+### Features
+- Named instances of Hampter for caching namespace/versioning ([`name='some_hampter_instance_name_here'`](#use-several-caches))
+- Time To Live (TTL) on cached responses ([`ttl=60`](#expire-results))
+- Cache index includes function body or not ([`rerun_on_edit=False`](#rerun-after-editing-a-function))
+- Keep results on disk across restarts (default), or only in memory until Python exits ([`persistent=False`](#forget-results-when-python-exits))
 
-```python
-import time
+### Installation
 
-@hampter(ttl=60)  # seconds
-def current_time():
-    return time.strftime('%H:%M:%S')
+Install the latest hampter version with:
+
+```sh
+pip install hampter
 ```
 
-## Force a new result
+### Why?
+In my machine learning tasks I have a lot of feature engineering functions that take a while to finish and I don't want to manage a seperate database/store.
 
-```python
-add(5, 3, hampter_force_generate=True)  # runs again and replaces the cached result
-add(5, 3, True)                         # same thing
-```
-
-Rename the argument if you like:
-
-```python
-from src.hampter.hampter_lib import set_force_generate_name
-
-set_force_generate_name('refresh')
-add(5, 3, refresh=True)
-```
-
-## Cache methods
-
-Instance variables are part of the cache key.
-
-```python
-class Car:
-    def __init__(self, color):
-        self.color = color
-
-    @hampter()
-    def describe(self):
-        return f'{self.color} car'
-
-Car('red').describe()   # runs
-Car('red').describe()   # cached: same color
-Car('blue').describe()  # runs
-```
-
-## Use several caches
-
-```python
-import random
-
-init('random.db', '.')
-
-@hampter('random.db')  # without a name, the last init is used
-def random_number(low, high):
-    return random.randint(low, high)
-```
-
-## Clear a function's results
-
-```python
-random_number.clear()
-```
-
-# Considerations
+### Considerations
 Because this is Quick & Dirty:
 - Results are stored with `pickle`, so only open cache files you trust.
 - This is designed for single threaded applications.
 
-## Feature List
-- I haven't considered what happens if someone writes a function, caches it, and then edits the function.
-- Cache per application runtime that terminates when application closes
+### Omri's TODO:
+- Add package website so our README can have a cute hampter png :)
+- Implement proper docs page :)
+- Add Github project flow to pypi  
+- Document weird behaviors to consider (eg. calling function that has differnet outputs for concurrent calls that depend on external global variables/other paramters that aren't documented in argumentrs/self instance variables state)
+- Improve decorator flag/arg names?
+- Steal flask's 'app' inteface (see https://pypi.org/project/Flask/ under 'Simple Example')

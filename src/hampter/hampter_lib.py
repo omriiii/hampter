@@ -1,3 +1,4 @@
+import contextlib
 import functools
 import hashlib
 import inspect
@@ -5,6 +6,7 @@ import keyword
 import os
 import pickle
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -18,13 +20,17 @@ from typing import get_type_hints
 
 import lmdb
 
-# Default db directory for the current OS
+DEFAULT_NAME = 'hampter_default_cache'  # used when initDefault was never called
+EXTENSION = '.mdb'  # what LMDB itself uses (data.mdb)
+
+# Default db directory for the current OS, created when first used. Always private to the user: cache files are pickles,
+# so whoever can write them can run code as you
 if os.name == 'nt':
-    DB_DIR = os.environ.get('PROGRAMDATA', 'C:/ProgramData')
+    DB_DIR = os.path.join(os.environ.get('LOCALAPPDATA') or os.path.expanduser('~/AppData/Local'), 'hampter')
 elif sys.platform == 'darwin':
-    DB_DIR = os.path.expanduser('~/Library/Application Support')
-else:
-    DB_DIR = '/var/'
+    DB_DIR = os.path.expanduser('~/Library/Caches/hampter')
+else:  # /var and /var/cache are only writable by root
+    DB_DIR = f'/var/tmp/hampter-{os.getuid()}'
 
 class CorruptedError(RuntimeError):
     """The cache file is damaged. Delete it to start with an empty cache."""
@@ -48,10 +54,21 @@ def _pack(key, result):
 # Initialized hampter instances: name -> open LMDB environment
 _instances = {}
 _files = {}  # name -> os.stat of the opened file, to notice when it was deleted or replaced
-_last = None  # name of the last instance init was called on
-_init_lock = threading.Lock()
-_force_name = 'hampter_force_generate'  # argument that makes a cached function run again, see set_force_generate_name
+_default = None  # name of the instance used by @hampter without a name, see initDefault
+_init_lock = threading.RLock()
+_rerun_on_edit = {}  # name -> bool, instances that are not in here use True
+_persistent = {}  # same
+_memory = {}  # name -> {key: entry}, the results that are not persistent
+_force_name = 'hampter_force_generate'  # argument that makes a cached function run again, see setForceGenerateVariableName
 _decorated = weakref.WeakSet()  # every cached function that still exists
+
+def _make_db_dir():
+    os.makedirs(DB_DIR, mode=0o700, exist_ok=True)
+    if os.name != 'nt':  # /var/tmp is shared, so another user could have created the folder first
+        info = os.lstat(DB_DIR)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o022:
+            raise PermissionError(f'hampter does not trust its default folder {DB_DIR}: it must be a real folder that you own and '
+                                  'only you can write to. Fix or delete it, or pass another folder to hampter_lib.init(name, folder)')
 
 def _open(path, map_size):
     if not os.path.isdir(os.path.dirname(path) or '.'):
@@ -73,28 +90,36 @@ def _add(name, path, map_size):
     _instances[name] = _open(path, map_size)
     _files[name] = os.stat(path)
 
-def init(name: str,
-         db_fname_dir: str=DB_DIR,
+def init(name: str,  # the .mdb extension is optional
+         db_fname_dir: str=None,  # existing folder, None = DB_DIR
          map_size: int=2**30):  # maximum db size in bytes
-    global _last
-    path = os.path.join(db_fname_dir, name)
+    if db_fname_dir is None:
+        _make_db_dir()
+        db_fname_dir = DB_DIR
+    name = name.removesuffix(EXTENSION)
+    path = os.path.join(db_fname_dir, name + EXTENSION)
     with _init_lock:
         if name in _instances:
             env = _instances[name]
             same_file = os.path.exists(path) and os.path.samestat(os.stat(path), _files[name])
             if same_file and env.info()['map_size'] == map_size:
-                _last = name
                 return  # already open, other threads may be using it
             _instances.pop(name).close()
         _add(name, path, map_size)
-        _last = name
+
+def initDefault(name: str=DEFAULT_NAME, db_fname_dir: str=None, map_size: int=2**30):
+    """Like init, and also makes it the instance that @hampter uses when it is not given a name."""
+    global _default
+    with _init_lock:
+        init(name, db_fname_dir, map_size)
+        _default = name.removesuffix(EXTENSION)
 
 def _check_force_name(func, name):
     if name in inspect.signature(func).parameters:
         raise TypeError(f"{func.__module__}.{func.__qualname__} has its own argument '{name}', so hampter cannot use that name to force "
-                        "a new result; pick another one with hampter_lib.set_force_generate_name(name)")
+                        "a new result; pick another one with hampter_lib.setForceGenerateVariableName(name)")
 
-def set_force_generate_name(name: str):
+def setForceGenerateVariableName(name: str):
     """Rename the hampter_force_generate argument of every cached function, also the already decorated ones."""
     global _force_name
     if not isinstance(name, str) or not name.isidentifier() or keyword.iskeyword(name):
@@ -102,6 +127,17 @@ def set_force_generate_name(name: str):
     for func in _decorated:
         _check_force_name(func, name)
     _force_name = name
+
+def _used_name(name):  # None = the default instance
+    return (name or _default or DEFAULT_NAME).removesuffix(EXTENSION)
+
+def setDefaultRerunOnEdit(rerun_on_edit: bool, name: str=None):
+    """Whether functions using this instance run again after their code changed, unless their decorator says otherwise."""
+    _rerun_on_edit[_used_name(name)] = rerun_on_edit
+
+def setDefaultPersistent(persistent: bool, name: str=None):
+    """Whether results of functions using this instance outlive this Python process, unless their decorator says otherwise."""
+    _persistent[_used_name(name)] = persistent
 
 def _reopen():  # LMDB environments must not be shared with a forked child
     for name, env in list(_instances.items()):
@@ -118,15 +154,18 @@ def _code_id(code):
               for c in code.co_consts]
     return repr((code.co_code, code.co_names, consts))
 
-def _identity(func, seen=()):
-    """What makes a function itself: name, code, defaults and captured variables."""
+def _identity(func, seen=(), with_code=True):
+    """What makes a function itself: name, code, defaults and captured variables. Without code: only name and captured variables."""
     func = getattr(func, '_hampter_func', func)
     if not isinstance(func, types.FunctionType):
         return func
     if func in seen:  # recursive
         return func.__qualname__
-    captured = [_identity(c.cell_contents, (*seen, func)) for c in func.__closure__ or ()]
-    return f'{func.__module__}.{func.__qualname__}:{_code_id(func.__code__)}', func.__defaults__, func.__kwdefaults__, captured
+    # A captured function with the same name is this function inside another decorator, so its code does not count either
+    captured = [_identity(c.cell_contents, (*seen, func), with_code or getattr(c.cell_contents, '__qualname__', None) != func.__qualname__)
+                for c in func.__closure__ or ()]
+    name = f'{func.__module__}.{func.__qualname__}'
+    return (f'{name}:{_code_id(func.__code__)}', func.__defaults__, func.__kwdefaults__, captured) if with_code else (name, captured)
 
 @functools.lru_cache
 def _names(code):
@@ -163,20 +202,27 @@ def _class_state(func, cls):
                 state[name].append(pickle.dumps(_identity(value), 5))
     return repr([item for item in state.items() if item[1]]).encode()
 
-def hampter(name: str=None,  # None = the instance init was last called on, looked up on every call
-        ttl: float=-1):  # seconds a result stays valid, -1 = forever
+def hampter(name: str=None,  # None = the default instance, looked up on every call
+        ttl: float=-1,  # seconds a result stays valid, -1 = forever
+        rerun_on_edit: bool=None,  # run again after the function's code changed, None = what the instance uses
+        persistent: bool=None):  # False = keep results in memory, until Python exits, None = what the instance uses
     if callable(name):  # plain @hampter without parentheses
         return hampter()(name)
     if ttl != -1 and not ttl > 0:
         raise ValueError(f'ttl must be a positive number of seconds or -1, got {ttl}')
 
     def get_env():
-        used = _last if name is None else name
-        if used is None:
-            raise RuntimeError('no hampter is initialized, call hampter_lib.init(name) first')
+        if name is None and _default is None:
+            with _init_lock:
+                if _default is None:  # another thread can have set it in the meantime
+                    initDefault()
+        used = _used_name(name)
         if used not in _instances:
             raise RuntimeError(f"hampter '{used}' is not initialized, call hampter_lib.init('{used}') first")
         return _instances[used]
+
+    def is_persistent(used):
+        return _persistent.get(used, True) if persistent is None else persistent
 
     def decorator(func):
         _check_force_name(func, _force_name)
@@ -186,13 +232,17 @@ def hampter(name: str=None,  # None = the instance init was last called on, look
         force_index = None if inspect.Parameter.VAR_POSITIONAL in kinds else sum(k <= inspect.Parameter.POSITIONAL_OR_KEYWORD for k in kinds)
         simple = all(k == inspect.Parameter.POSITIONAL_OR_KEYWORD for k in kinds)
         prefix = hashlib.sha256(f'v3:{func.__module__}.{func.__qualname__}'.encode()).digest()[:8]
-        identity = lambda: hashlib.sha256(pickle.dumps(_identity(func), 5)).digest()
+        identity = lambda with_code: hashlib.sha256(pickle.dumps(_identity(func, with_code=with_code), 5)).digest()
         is_method = func.__qualname__.rpartition('.')[0].rpartition('.')[2] not in ('', '<locals>')
-        fixed_identity = None if getattr(func, '__closure__', None) else identity()  # captured variables can change
+        # Captured variables can change, so only functions without them have a fixed identity
+        fixed_identity = None if getattr(func, '__closure__', None) else {b: identity(b) for b in (True, False)}
 
         @functools.wraps(func)
         def wrapper(*args, **kwargs):
-            env = get_env()
+            used = _used_name(name)
+            env = get_env() if is_persistent(used) else None  # without one, no file is needed
+            memory = _memory.setdefault(used, {})
+            with_code = bool(_rerun_on_edit.get(used, True) if rerun_on_edit is None else rerun_on_edit)
             force_name = _force_name
             force = False  # not passed to func and not part of the key
             if force_name in kwargs:
@@ -209,8 +259,8 @@ def hampter(name: str=None,  # None = the instance init was last called on, look
                 first = bound.args[:1]
                 call = (bound.args, sorted(bound.kwargs.items())) if bound.kwargs else bound.args
             try:
-                digest = hashlib.sha256((fixed_identity or identity()) + pickle.dumps(call, 5))
-                if is_method and first:
+                digest = hashlib.sha256((fixed_identity[with_code] if fixed_identity else identity(with_code)) + pickle.dumps(call, 5))
+                if with_code and is_method and first:  # the rest of the class counts as code too
                     cls = first[0] if isinstance(first[0], type) else type(first[0])
                     digest.update(_class_state(func, cls))
                 key = prefix + digest.digest()[:16]
@@ -218,8 +268,8 @@ def hampter(name: str=None,  # None = the instance init was last called on, look
                 raise TypeError(f'hampter cannot build a cache key for {func.__qualname__}: {e}') from e
 
             try:
-                with env.begin(buffers=True) as txn:
-                    hit = None if force else txn.get(key)
+                with env.begin(buffers=True) if env else contextlib.nullcontext(memory) as store:
+                    hit = None if force else store.get(key)
                     if hit is not None:
                         if len(hit) < _header.size or zlib.crc32(hit[4:], zlib.crc32(key)) != _header.unpack_from(hit)[0]:
                             raise _corrupted(env.path(), 'checksum mismatch')
@@ -236,6 +286,9 @@ def hampter(name: str=None,  # None = the instance init was last called on, look
             except Exception as e:
                 warnings.warn(f'hampter cannot cache the result of {func.__qualname__}: {e}')
                 return result
+            if not env:
+                memory[key] = entry
+                return result
             try:
                 with env.begin(write=True) as txn:
                     txn.put(key, entry)
@@ -246,6 +299,13 @@ def hampter(name: str=None,  # None = the instance init was last called on, look
             return result
 
         def clear():  # forget this function's results
+            used = _used_name(name)
+            memory = _memory.get(used, {})
+            for key in list(memory):
+                if key.startswith(prefix):
+                    memory.pop(key, None)
+            if not is_persistent(used) and used not in _instances:
+                return
             with get_env().begin(write=True) as txn, txn.cursor() as cur:
                 found = cur.set_range(prefix)
                 while found and cur.key().startswith(prefix):

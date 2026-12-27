@@ -1,5 +1,6 @@
 """Run with: python -m unittest -v unit_tests"""
 import contextlib
+import functools
 import gc
 import io
 import math
@@ -34,18 +35,21 @@ class HampterTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.dir = tmp.name
-        self.path = os.path.join(self.dir, 'db')
+        self.path = os.path.join(self.dir, 'db.mdb')
         self.out = io.StringIO()  # collects the "Before/After execution" prints
         out = contextlib.redirect_stdout(self.out)
         out.__enter__()
         self.addCleanup(out.__exit__, None, None, None)
         self.addCleanup(self.close)
-        hampter_lib.init('db', self.dir)
+        hampter_lib.initDefault('db', self.dir)
 
     def close(self):
         for name in list(hampter_lib._instances):
             hampter_lib._instances.pop(name).close()
-        hampter_lib._last = None
+        hampter_lib._default = None
+        hampter_lib._rerun_on_edit.clear()
+        hampter_lib._persistent.clear()
+        hampter_lib._memory.clear()  # like a new process
 
     def runs(self):
         """How many times a cached function really ran."""
@@ -133,7 +137,7 @@ class TestCorruption(HampterTest):
     def test_command_in_the_error_deletes_the_cache(self):
         folder = os.path.join(self.dir, "it's a folder; with $odd names")
         os.mkdir(folder)
-        self.path = os.path.join(folder, 'db')
+        self.path = os.path.join(folder, 'db.mdb')
         self.write(b'garbage' * 1000)
         open(self.path + '-lock', 'w').close()
         bystander = os.path.join(folder, 'db2')
@@ -503,10 +507,10 @@ class TestDefaultInstance(HampterTest):
     def entries(self, name):
         return hampter_lib._instances[name].stat()['entries']
 
-    def test_without_a_name_uses_the_last_init(self):
-        hampter_lib.init('second', self.dir)
+    def test_without_a_name_uses_the_default(self):
+        hampter_lib.init('second', self.dir)  # a plain init does not change the default
         self.assertEqual(hampter_lib.hampter()(value)(1), value(1))
-        self.assertEqual([self.entries('db'), self.entries('second')], [0, 1])
+        self.assertEqual([self.entries('db'), self.entries('second')], [1, 0])
 
     def test_all_ways_to_write_it(self):
         for cached in (hampter_lib.hampter(value), hampter_lib.hampter()(value), hampter_lib.hampter(ttl=60)(value), hampter_lib.hampter('db')(value)):
@@ -514,31 +518,245 @@ class TestDefaultInstance(HampterTest):
             self.assertEqual(cached.__name__, 'value')
         self.assertEqual(self.runs(), 1)
 
-    def test_decorated_before_init(self):
+    def test_decorated_before_init_default(self):
         self.close()
         cached = hampter_lib.hampter()(value)
-        with self.assertRaisesRegex(RuntimeError, 'no hampter is initialized, call hampter_lib.init'):
-            cached(1)
-        hampter_lib.init('db', self.dir)
+        hampter_lib.initDefault('db', self.dir)
         self.assertEqual(cached(1), value(1))
+        self.assertEqual(self.entries('db'), 1)
 
-    def test_follows_a_later_init_but_a_name_does_not(self):
+    def test_follows_a_later_init_default_but_a_name_does_not(self):
         unnamed, named = hampter_lib.hampter()(value), hampter_lib.hampter('db')(value)
-        hampter_lib.init('second', self.dir)
+        hampter_lib.initDefault('second.mdb', self.dir)
         unnamed(1), named(2), named(3)
         self.assertEqual([self.entries('db'), self.entries('second')], [2, 1])
 
-    def test_init_on_an_open_instance_makes_it_the_last(self):
+    def test_init_default_on_an_open_instance(self):
         hampter_lib.init('second', self.dir)
-        hampter_lib.init('db', self.dir)
+        hampter_lib.initDefault('second', self.dir)
         hampter_lib.hampter()(value)(1)
-        self.assertEqual([self.entries('db'), self.entries('second')], [1, 0])
+        self.assertEqual([self.entries('db'), self.entries('second')], [0, 1])
 
-    def test_failed_init_does_not_become_the_last(self):
+    def test_failed_init_default_keeps_the_old_one(self):
         with self.assertRaises(FileNotFoundError):
-            hampter_lib.init('bad', os.path.join(self.dir, 'missing'))
+            hampter_lib.initDefault('bad', os.path.join(self.dir, 'missing'))
         hampter_lib.hampter()(value)(1)
         self.assertEqual(self.entries('db'), 1)
+
+
+def _version(n, extra=''):
+    """The function f as it looks after its n-th edit."""
+    scope = {'__name__': 'edited'}
+    exec(f'def f(x{extra}): return x, {n}', scope)
+    return scope['f']
+
+
+class TestRerunOnEdit(HampterTest):
+    def results(self, cache, versions=(1, 2)):
+        return [cache(_version(n))(0)[1] for n in versions]
+
+    def test_on_by_default(self):
+        self.assertEqual(self.results(hampter_lib.hampter()), [1, 2])
+        self.assertEqual(self.results(hampter_lib.hampter('db')), [1, 2])
+        self.assertEqual(self.runs(), 2)  # once per edit
+
+    def test_off_in_the_decorator(self):
+        cache = hampter_lib.hampter(rerun_on_edit=False)
+        self.assertEqual(self.results(cache), [1, 1])
+        self.assertEqual(cache(_version(3))(5), (5, 3))  # other arguments still run
+        self.assertEqual(cache(_version(4, ', y=1'))(5), (5, 4))  # and so does a new argument
+        cache(_version(1)).clear()
+        self.assertEqual(self.results(cache, [2]), [2])
+
+    def test_per_instance(self):
+        hampter_lib.init('second', self.dir)
+        hampter_lib.setDefaultRerunOnEdit(False, 'second.mdb')
+        self.assertEqual(self.results(hampter_lib.hampter('second')), [1, 1])
+        self.assertEqual(self.results(hampter_lib.hampter()), [1, 2])
+        self.assertEqual(self.results(hampter_lib.hampter('second', rerun_on_edit=True)), [1, 2])  # the decorator wins
+
+    def test_default_instance(self):
+        cache = hampter_lib.hampter()
+        hampter_lib.setDefaultRerunOnEdit(False)
+        self.assertEqual(self.results(cache), [1, 1])
+        hampter_lib.setDefaultRerunOnEdit(True)  # also applies to functions that are already decorated
+        self.assertEqual(self.results(cache), [1, 2])
+
+    def test_default_instance_before_it_is_opened(self):
+        self.close()
+        hampter_lib.setDefaultRerunOnEdit(False)
+        with mock.patch.object(hampter_lib, 'DB_DIR', os.path.join(self.dir, 'default')):
+            self.assertEqual(self.results(hampter_lib.hampter()), [1, 1])
+
+    def test_off_still_uses_captured_variables(self):
+        def adder(n):
+            return hampter_lib.hampter(rerun_on_edit=False)(lambda x: x + n)
+        self.assertEqual([adder(1)(1), adder(10)(1)], [2, 11])
+
+    def test_off_inside_another_decorator(self):
+        def other(func):
+            return functools.wraps(func)(lambda *args: func(*args))
+        self.assertEqual(self.results(lambda f: hampter_lib.hampter(rerun_on_edit=False)(other(f))), [1, 1])
+
+    def test_off_for_a_method(self):
+        def edited(n):
+            scope = {'__name__': __name__}
+            exec(f'class Shop:\n def helper(self): return {n}\n def f(self): return self.helper(), {n}', scope)
+            return scope['Shop']
+        for rerun, expected in ((False, [(1, 1), (1, 1)]), (True, [(1, 1), (2, 2)])):
+            results = []
+            for n in (1, 2):
+                cls = edited(n)
+                with mock.patch.dict(globals(), Shop=cls):
+                    results.append(hampter_lib.hampter(rerun_on_edit=rerun)(cls.f)(cls()))
+            self.assertEqual(results, expected)
+
+
+class TestPersistent(HampterTest):
+    def entries(self, name='db'):
+        return hampter_lib._instances[name].stat()['entries']
+
+    def test_on_by_default(self):
+        hampter_lib.hampter()(value)(1)
+        self.assertEqual(self.entries(), 1)
+
+    def test_off_in_the_decorator(self):
+        cached = hampter_lib.hampter(persistent=False)(value)
+        self.assertEqual([cached(1), cached(1)], [value(1)] * 2)
+        self.assertEqual((self.runs(), self.entries()), (1, 0))
+
+    def test_off_is_gone_in_a_new_process(self):
+        code = ('from src.hampter import hampter_lib; import sys\n'
+                'def f(x): return x\n'
+                'hampter_lib.initDefault("db", sys.argv[1]); f = hampter_lib.hampter(persistent=sys.argv[2] == "on")(f); f(1); f(1)')
+        self.close()
+        for flag, expected in (('off', [1, 1]), ('on', [1, 0])):
+            out = [subprocess.run([sys.executable, '-c', code, self.dir, flag], cwd=os.path.dirname(HERE), capture_output=True,
+                                  text=True, check=True).stdout for _ in range(2)]
+            self.assertEqual([o.count('Before execution') for o in out], expected)
+
+    def test_per_instance(self):
+        hampter_lib.init('second', self.dir)
+        hampter_lib.setDefaultPersistent(False, 'second.mdb')
+        hampter_lib.hampter('second')(value)(1), hampter_lib.hampter()(value)(1)
+        self.assertEqual((self.entries('second'), self.entries()), (0, 1))
+        hampter_lib.hampter('second', persistent=True)(value)(1)  # the decorator wins
+        self.assertEqual(self.entries('second'), 1)
+        self.assertEqual(self.runs(), 3)  # instances do not share results
+
+    def test_default_instance_without_init_creates_no_file(self):
+        self.close()
+        hampter_lib.setDefaultPersistent(False)
+        folder = os.path.join(self.dir, 'default')
+        with mock.patch.object(hampter_lib, 'DB_DIR', folder):
+            cached = hampter_lib.hampter()(value)
+            cached(1), cached(1), cached.clear()
+        self.assertEqual(self.runs(), 1)
+        self.assertFalse(os.path.exists(folder))
+
+    def test_off_with_the_other_features(self):
+        cached = hampter_lib.hampter(persistent=False, ttl=60)(lambda: [1])
+        cached().append(2)
+        self.assertEqual(cached(), [1])  # changing a returned object does not change the cache
+        cached(hampter_force_generate=True)
+        self.assertEqual(self.runs(), 2)
+        with mock.patch.object(time, 'time', return_value=time.time() + 61):
+            cached()
+        self.assertEqual(self.runs(), 3)
+        other = hampter_lib.hampter(persistent=False)(value)
+        other(1), cached.clear(), other(1)
+        self.assertEqual(self.runs(), 4)
+        cached()
+        self.assertEqual(self.runs(), 5)
+
+    def test_clear_forgets_both_kinds(self):
+        saved, temporary = hampter_lib.hampter()(value), hampter_lib.hampter(persistent=False)(value)
+        saved(1), temporary(1), temporary.clear(), saved(1), temporary(1)
+        self.assertEqual(self.runs(), 4)
+
+
+class TestWithoutInit(HampterTest):
+    def setUp(self):
+        super().setUp()
+        self.close()
+        self.default = os.path.join(self.dir, 'default')  # never touch the real default cache
+        patch = mock.patch.object(hampter_lib, 'DB_DIR', self.default)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_uses_the_default_cache(self):
+        cached = hampter_lib.hampter()(value)
+        self.assertFalse(os.path.exists(self.default))  # decorating alone creates nothing
+        cached(1), cached(1)
+        self.assertEqual(self.runs(), 1)
+        self.assertIn('hampter_default_cache.mdb', os.listdir(self.default))
+        self.close()
+        cached(1)
+        self.assertEqual(self.runs(), 1)  # still there after a restart
+
+    def test_plain_init_does_not_replace_it(self):
+        hampter_lib.init('db', self.dir)
+        hampter_lib.hampter()(value)(1)
+        self.assertIn('hampter_default_cache.mdb', os.listdir(self.default))
+
+    def test_init_default_replaces_it(self):
+        cached = hampter_lib.hampter()(value)
+        cached(1)
+        hampter_lib.initDefault('db', self.dir)
+        cached(1)
+        self.assertEqual(self.runs(), 2)
+
+    def test_init_default_can_change_only_the_size(self):
+        hampter_lib.initDefault(map_size=2 ** 31)
+        self.assertEqual(hampter_lib._instances['hampter_default_cache'].info()['map_size'], 2 ** 31)
+        self.assertIn('hampter_default_cache.mdb', os.listdir(self.default))
+
+    def test_first_calls_from_many_threads(self):
+        cached, results, barrier = hampter_lib.hampter()(value), [], threading.Barrier(8)
+        def work(i):
+            barrier.wait()
+            results.append(cached(i) == value(i))
+        threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+        [t.start() for t in threads], [t.join() for t in threads]
+        self.assertEqual(results, [True] * 8)
+
+    def test_init_without_a_folder_uses_the_default_folder(self):
+        hampter_lib.init('mine')
+        self.assertIn('mine.mdb', os.listdir(self.default))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_default_folder_is_private(self):
+        hampter_lib.hampter()(value)(1)
+        self.assertEqual(os.stat(self.default).st_mode & 0o777, 0o700)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permissions')
+    def test_untrusted_default_folder_is_refused(self):
+        cached = hampter_lib.hampter()(value)
+        os.mkdir(self.default)
+        os.chmod(self.default, 0o777)
+        with self.assertRaisesRegex(PermissionError, 'does not trust'):
+            cached(1)
+        os.chmod(self.default, 0o700)
+        with mock.patch.object(os, 'getuid', return_value=os.getuid() + 1), self.assertRaisesRegex(PermissionError, 'does not trust'):
+            cached(1)
+        os.rename(self.default, self.default + '2')
+        os.symlink(self.default + '2', self.default)
+        with self.assertRaisesRegex(PermissionError, 'does not trust'):
+            cached(1)
+
+
+class TestFileExtension(HampterTest):
+    def test_added_when_missing(self):
+        for name, file in (('a', 'a.mdb'), ('b.mdb', 'b.mdb'), ('v1.2', 'v1.2.mdb')):
+            with self.subTest(name=name):
+                hampter_lib.init(name, self.dir)
+                self.assertIn(file, os.listdir(self.dir))
+                self.assertEqual(hampter_lib.hampter(name)(value)(1), value(1))
+
+    def test_with_and_without_it_is_the_same_cache(self):
+        hampter_lib.init('db.mdb', self.dir)
+        hampter_lib.hampter('db')(value)(1), hampter_lib.hampter('db.mdb')(value)(1)
+        self.assertEqual(self.runs(), 1)
 
 
 _calls = []
@@ -563,7 +781,7 @@ class TestForceGenerate(HampterTest):
     def setUp(self):
         super().setUp()
         _calls.clear()
-        self.addCleanup(hampter_lib.set_force_generate_name, 'hampter_force_generate')
+        self.addCleanup(hampter_lib.setForceGenerateVariableName, 'hampter_force_generate')
 
     def test_replaces_the_cached_result(self):
         cached = hampter_lib.hampter()(numbered)
@@ -609,9 +827,9 @@ class TestForceGenerate(HampterTest):
     def test_name_overlap_fails_when_decorating(self):
         def f(x, hampter_force_generate):
             return x, hampter_force_generate
-        with self.assertRaisesRegex(TypeError, "own argument 'hampter_force_generate'.*set_force_generate_name"):
+        with self.assertRaisesRegex(TypeError, "own argument 'hampter_force_generate'.*setForceGenerateVariableName"):
             hampter_lib.hampter()(f)
-        hampter_lib.set_force_generate_name('refresh')
+        hampter_lib.setForceGenerateVariableName('refresh')
         cached = hampter_lib.hampter()(f)
         self.assertEqual(cached(1, 2), (1, 2))
         self.assertEqual(cached(1, hampter_force_generate=2, refresh=True), (1, 2))
@@ -654,7 +872,7 @@ class TestForceGenerate(HampterTest):
     def test_rename(self):
         cached = hampter_lib.hampter()(numbered)  # decorated before the rename
         cached(1)
-        hampter_lib.set_force_generate_name('refresh')
+        hampter_lib.setForceGenerateVariableName('refresh')
         self.assertEqual(cached(1), (1, 0, 1))  # renaming keeps the cache
         self.assertEqual(cached(1, refresh=True), (1, 0, 2))
         with self.assertRaises(TypeError):
@@ -665,8 +883,8 @@ class TestForceGenerate(HampterTest):
             return x, force_generate
         cached = hampter_lib.hampter()(f)
         self.assertEqual(cached(1, force_generate=True), (1, True))
-        with self.assertRaisesRegex(TypeError, "own argument 'force_generate'.*set_force_generate_name"):
-            hampter_lib.set_force_generate_name('force_generate')
+        with self.assertRaisesRegex(TypeError, "own argument 'force_generate'.*setForceGenerateVariableName"):
+            hampter_lib.setForceGenerateVariableName('force_generate')
 
     def test_rename_overlapping_any_decorated_function(self):
         def add(a, b):
@@ -680,7 +898,7 @@ class TestForceGenerate(HampterTest):
         first, second, other = hampter_lib.hampter()(add), hampter_lib.hampter('db', ttl=60)(star), hampter_lib.hampter()(numbered)
         for name, func in (('a', 'add'), ('b', 'add'), ('items', 'star'), ('key', 'star'), ('options', 'star'), ('inner', 'Local.method'), ('y', 'numbered')):
             with self.assertRaisesRegex(TypeError, f"{func} has its own argument '{name}'"):
-                hampter_lib.set_force_generate_name(name)
+                hampter_lib.setForceGenerateVariableName(name)
         self.assertEqual([first(1, 2), first(1, 2, hampter_force_generate=True)], [3, 3])  # the old name still works
         self.assertEqual(self.runs(), 2)
 
@@ -689,15 +907,15 @@ class TestForceGenerate(HampterTest):
             return only_here
         cached = hampter_lib.hampter()(f)
         with self.assertRaises(TypeError):
-            hampter_lib.set_force_generate_name('only_here')
+            hampter_lib.setForceGenerateVariableName('only_here')
         del cached
         gc.collect()
-        hampter_lib.set_force_generate_name('only_here')
+        hampter_lib.setForceGenerateVariableName('only_here')
 
     def test_invalid_names(self):
         for name in ('', 'not valid', '1st', 'class', None, 5):
             with self.assertRaises(ValueError):
-                hampter_lib.set_force_generate_name(name)
+                hampter_lib.setForceGenerateVariableName(name)
 
 
 class TestErrors(HampterTest):

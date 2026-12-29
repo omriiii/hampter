@@ -1,4 +1,12 @@
 
+
+Docs to cover:
+- All feature flags (ie each flag has its own topics discussed)
+- Hampter Instance (is that the term we wanna lock in on?)
+- Show what default no args hampter is equivilent to if we were to populate all arguments
+- Considerations & Undocumented Behavior (multithread reads, function body pulling different values)
+
+
 ### Default hampter
 
 `@hampter()` without a name uses the **default hampter**. With no setup, that is `hampter_default_cache.mdb`, stored in:
